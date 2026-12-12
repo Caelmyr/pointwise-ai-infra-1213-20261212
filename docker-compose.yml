@@ -1,0 +1,9 @@
+services:
+  app:
+    build:
+      context: .
+    ports:
+      - "24485:24485"
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"

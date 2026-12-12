@@ -1,0 +1,26 @@
+[
+  {
+    "event_id": "ev-101",
+    "revision": 1,
+    "actor": "approval",
+    "action": "approve",
+    "resource": "invoice/7",
+    "detail": "审批通过🔎"
+  },
+  {
+    "event_id": "ev-102",
+    "revision": 2,
+    "actor": "config",
+    "action": "update",
+    "resource": "audit/policy",
+    "detail": "引号\"与换行\\n保持"
+  },
+  {
+    "event_id": "ev-103",
+    "revision": 1,
+    "actor": "security",
+    "action": "rollback",
+    "resource": "审计/策略",
+    "detail": "权限已回滚"
+  }
+]
