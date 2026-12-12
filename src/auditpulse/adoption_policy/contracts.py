@@ -6,6 +6,26 @@ from auditpulse.resume_planner import ResumePlan
 
 
 @dataclass(frozen=True)
+class GapRange:
+    """An absolute half-open byte interval not yet covered by verified events."""
+
+    start: int
+    end: int
+    reason: str = "uncovered-range"
+
+    def __post_init__(self):
+        if self.start < 0 or self.end < self.start:
+            raise ValueError("gap range must be a nonnegative half-open interval")
+
+    @property
+    def length(self) -> int:
+        return self.end - self.start
+
+    def payload(self) -> dict[str, Any]:
+        return {"start": self.start, "end": self.end, "reason": self.reason}
+
+
+@dataclass(frozen=True)
 class AdoptionPlan:
     mode: str
     active: bool

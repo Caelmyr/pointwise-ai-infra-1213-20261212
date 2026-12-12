@@ -11,7 +11,15 @@ from auditpulse.adoption_policy import AdoptionPlan
 from auditpulse.framed_input import FaultFact, FrameFact
 from auditpulse.json_guard import AuditEvent
 
-from .contracts import LeaseRecord, SessionState, SnapshotRecord, StoreError
+from .contracts import (
+    POLICIES,
+    LeaseRecord,
+    RepairError,
+    RepairRecord,
+    SessionState,
+    SnapshotRecord,
+    StoreError,
+)
 
 
 SCHEMA = """
@@ -23,7 +31,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     magic_seen INTEGER NOT NULL,
     ended INTEGER NOT NULL,
     fatal INTEGER NOT NULL,
-    revision INTEGER NOT NULL
+    revision INTEGER NOT NULL,
+    policy TEXT NOT NULL DEFAULT 'retain'
 );
 CREATE TABLE IF NOT EXISTS frames (
     session_id TEXT NOT NULL,
@@ -70,6 +79,18 @@ CREATE TABLE IF NOT EXISTS leases (
     session_id TEXT NOT NULL,
     generation INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS repairs (
+    session_id TEXT NOT NULL,
+    start INTEGER NOT NULL,
+    end INTEGER NOT NULL,
+    data_sha256 TEXT NOT NULL,
+    data BLOB NOT NULL,
+    frame_count INTEGER NOT NULL DEFAULT 0,
+    event_count INTEGER NOT NULL DEFAULT 0,
+    ended INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(session_id, start, end)
+);
 """
 
 
@@ -81,6 +102,19 @@ class AuditSessionStore:
         self.connection = sqlite3.connect(path, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
         self.connection.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after the initial product schema."""
+        columns = {
+            row["name"]
+            for row in self.connection.execute("PRAGMA table_info(sessions)")
+        }
+        if "policy" not in columns:
+            self.connection.execute(
+                "ALTER TABLE sessions ADD COLUMN policy TEXT NOT NULL DEFAULT 'retain'"
+            )
+            self.connection.commit()
 
     def close(self):
         self.connection.close()
@@ -116,7 +150,22 @@ class AuditSessionStore:
             bool(row["ended"]),
             bool(row["fatal"]),
             int(row["revision"]),
+            str(row["policy"] if "policy" in row.keys() else "retain"),
         )
+
+    def ensure_session(self, session_id: str, policy: str = "retain") -> SessionState:
+        if policy not in POLICIES:
+            raise StoreError(f"unknown adoption policy: {policy}")
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT INTO sessions(session_id,pending,position,magic_seen,"
+                "ended,fatal,revision,policy) "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id) DO NOTHING",
+                (session_id, b"", 0, 0, 0, 0, 1, policy),
+            )
+        state = self.state(session_id)
+        assert state is not None
+        return state
 
     def checkpoint(
         self,
@@ -132,19 +181,32 @@ class AuditSessionStore:
     ) -> SessionState:
         with self.transaction() as connection:
             previous = connection.execute(
-                "SELECT revision FROM sessions WHERE session_id=?", (session_id,)
+                "SELECT revision,policy FROM sessions WHERE session_id=?",
+                (session_id,),
             ).fetchone()
-            revision = 1 if previous is None else int(previous["revision"]) + 1
-            connection.execute(
-                "INSERT INTO sessions VALUES(?,?,?,?,?,?,?) "
-                "ON CONFLICT(session_id) DO UPDATE SET pending=excluded.pending,"
-                "position=excluded.position,magic_seen=excluded.magic_seen,"
-                "ended=excluded.ended,fatal=excluded.fatal,revision=excluded.revision",
-                (
-                    session_id, pending, position, int(magic_seen),
-                    int(ended), int(fatal), revision,
-                ),
-            )
+            if previous is None:
+                revision = 1
+                policy = "retain"
+                connection.execute(
+                    "INSERT INTO sessions(session_id,pending,position,magic_seen,"
+                    "ended,fatal,revision,policy) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        session_id, pending, position, int(magic_seen),
+                        int(ended), int(fatal), revision, policy,
+                    ),
+                )
+            else:
+                revision = int(previous["revision"]) + 1
+                policy = str(previous["policy"])
+                connection.execute(
+                    "UPDATE sessions SET pending=?,position=?,magic_seen=?,"
+                    "ended=?,fatal=?,revision=? WHERE session_id=?",
+                    (
+                        pending, position, int(magic_seen),
+                        int(ended), int(fatal), revision, session_id,
+                    ),
+                )
             for frame in frames:
                 status = "valid" if frame.valid else "crc-error"
                 reason = "" if frame.valid else "crc-mismatch"
@@ -171,7 +233,7 @@ class AuditSessionStore:
                     ),
                 )
         return SessionState(
-            session_id, pending, position, magic_seen, ended, fatal, revision
+            session_id, pending, position, magic_seen, ended, fatal, revision, policy
         )
 
     def events(self, session_id: str) -> tuple[AuditEvent, ...]:
@@ -314,6 +376,100 @@ class AuditSessionStore:
             for row in rows
         )
 
+    # -- immutable absolute-range repairs ---------------------------------
+
+    def repair_record(
+        self, session_id: str, start: int, end: int
+    ) -> RepairRecord | None:
+        row = self.connection.execute(
+            "SELECT * FROM repairs WHERE session_id=? AND start=? AND end=?",
+            (session_id, start, end),
+        ).fetchone()
+        return None if row is None else self._repair_from_row(row)
+
+    def repair_records(self, session_id: str) -> tuple[RepairRecord, ...]:
+        rows = self.connection.execute(
+            "SELECT * FROM repairs WHERE session_id=? ORDER BY start,end",
+            (session_id,),
+        )
+        return tuple(self._repair_from_row(row) for row in rows)
+
+    def overlapping_repair(
+        self,
+        session_id: str,
+        start: int,
+        end: int,
+    ) -> RepairRecord | None:
+        """Return a different stored repair whose half-open range overlaps."""
+        rows = self.connection.execute(
+            "SELECT * FROM repairs WHERE session_id=? AND start < ? AND end > ? "
+            "ORDER BY start",
+            (session_id, end, start),
+        )
+        for row in rows:
+            record = self._repair_from_row(row)
+            if (record.start, record.end) != (start, end):
+                return record
+        return None
+
+    def save_repair(
+        self,
+        session_id: str,
+        start: int,
+        end: int,
+        data: bytes,
+        data_digest: str,
+        *,
+        frame_count: int,
+        event_count: int,
+        ended: bool,
+        inserted_events: Iterable[AuditEvent],
+    ) -> RepairRecord:
+        created_at = time.time_ns()
+        with self.transaction() as connection:
+            try:
+                connection.execute(
+                    "INSERT INTO repairs(session_id,start,end,data_sha256,data,"
+                    "frame_count,event_count,ended,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        session_id, start, end, data_digest, sqlite3.Binary(data),
+                        frame_count, event_count, int(ended), created_at,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise RepairError(
+                    "repair-range-conflict",
+                    f"range [{start},{end}) already has verified repair bytes",
+                    status=409,
+                ) from exc
+            for event in inserted_events:
+                connection.execute(
+                    "INSERT OR IGNORE INTO events VALUES(?,?,?,?,?)",
+                    (
+                        session_id, event.event_id, event.revision,
+                        json.dumps(event.payload(), ensure_ascii=False, sort_keys=True),
+                        event.frame_start,
+                    ),
+                )
+        record = self.repair_record(session_id, start, end)
+        assert record is not None
+        return record
+
+    @staticmethod
+    def _repair_from_row(row: sqlite3.Row) -> RepairRecord:
+        return RepairRecord(
+            session_id=row["session_id"],
+            start=int(row["start"]),
+            end=int(row["end"]),
+            data_sha256=row["data_sha256"],
+            data=bytes(row["data"]),
+            frame_count=int(row["frame_count"]),
+            event_count=int(row["event_count"]),
+            ended=bool(row["ended"]),
+            created_at=int(row["created_at"]),
+        )
+
     def summary(self, session_id: str) -> dict[str, Any]:
         state = self.state(session_id)
         latest = self.latest_snapshot(session_id)
@@ -322,5 +478,6 @@ class AuditSessionStore:
             "frame_count": len(self.frames(session_id)),
             "fault_count": len(self.faults(session_id)),
             "event_count": len(self.events(session_id)),
+            "repair_count": len(self.repair_records(session_id)),
             "latest_snapshot": None if latest is None else latest.payload(),
         }
